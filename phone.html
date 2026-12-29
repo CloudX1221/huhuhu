@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>手机端语音指令执行 PoC（VoiceAbility + query）</title>
+<title>手机端语音指令执行 PoC（UIAbility + query / agentInfo 定向）</title>
 <style>
-  body { font-family: -apple-system, 'PingFang SC', sans-serif; max-width: 760px; margin: 0 auto; padding: 20px; line-height: 2; }
+  body { font-family: -apple-system, 'PingFang SC', sans-serif; max-width: 780px; margin: 0 auto; padding: 20px; line-height: 2; }
   h3 { margin: 26px 0 8px; font-size: 15px; color: #333; border-bottom: 2px solid #eee; padding-bottom: 6px; }
   .note { font-size: 13px; color: #888; margin: 0 0 10px; line-height: 1.7; }
   .warnbox { background: #fff7e6; border: 1px solid #ffd591; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.9; color: #614700; }
@@ -15,6 +15,8 @@
   a:hover, button:hover { background: #f0f2f5; }
   .key { background: #1f6feb; border-color: #1f6feb; color: #fff; }
   .key:hover { background: #1a5fd0; }
+  .key2 { background: #8250df; border-color: #8250df; color: #fff; }
+  .key2:hover { background: #6b3fc4; }
   .probe { background: #1a7f37; border-color: #1a7f37; color: #fff; }
   .probe:hover { background: #14612a; }
   .warn { background: #f3f4f6; border-color: #b8bec7; color: #444; }
@@ -28,102 +30,83 @@
 </head>
 <body>
 
-<h3>手机端语音指令执行 PoC：exported=true 的 UIAbility（VoiceAbility）</h3>
+<h3>手机端语音指令执行 PoC：exported=true UIAbility（VoiceAbility）</h3>
 
 <div class="warnbox">
-  <b>先看这里：白屏 = 冷启动被拦，不是载荷问题。</b><br>
-  <code>page=CustomWebPage&amp;launchFrom=deepResearch</code> 的门控是“赋值式”：
-  冷启动 <code>onWindowStageCreate:2224-2244</code> 下 <code>isFromWhiteList / isInWhiteList</code> 不通过时
-  <code>webParam.uri</code> 不赋值 → <code>loadUrl uri is empty</code> → <b>白屏</b>。
-  实测日志 <code>deepResearch cold start blocked</code> 即为此<br>
-  正确姿势（热启动，必须全部满足）：<br>
-  1. 先正常打开小艺，停在<b>小艺主智能体对话页</b>（<code>getCurFullAgentId() === XIAOYI_AGENT_ID</code>），
-  然后<b>切到后台（不要杀进程、不要 force-stop）</b>；<br>
-  2. 导航栈顶<b>不是</b> CustomWebPage（若已停在 Web 页，先返回主对话）；<br>
-  3. 用<b>华为浏览器</b>打开本页并点击按钮（<code>com.huawei.hmos.browser</code> 在调用方白名单）。<br>
-  判读：热启动成功时日志会出现 <code>deepResearch hot start blocked</code>（URL 白名单未命中时的已知实现缺陷）
-  且随后仍有 <code>LoadUrlWithHeaders</code>；冷启动只有 <code>deepResearch cold start blocked</code> + 白屏。
+  <b>白屏/入口前提</b>（实测结论）：白名单域名 <b>只能用 <code>h5hosting-drcn.dbankcdn.cn</code>（.cn）</b>，
+  写成 .com 会被 <code>isInWhiteList</code> 拒绝 → <code>deepResearch hot/cold start blocked</code> → <code>loadUrl uri is empty</code> → 白屏。<br>
+  另需：小艺已登录、已同意隐私协议、当前主智能体为小艺（<code>XIAOYI_AGENT_ID</code>），
+  从<b>华为浏览器</b>点击（<code>appidAllowed: true</code>）。
 </div>
 
 <p class="note">
-  背景：关联修复 <code>09b2ef3d63c</code> 把三份 <code>LinkProcessUtil.checkAbilityCanLaunch</code> 的异常分支由
-  <code>return true</code> 改为 <code>return false</code>（fail-closed）。原 H1/H3 目标是
-  <code>WakeupServiceExtAbility</code>（ServiceExtensionAbility），<code>bundleManager.queryAbilityInfo</code>
-  查询扩展 Ability 会抛 <code>17700003</code>，因此现在被拒绝，只剩 <code>document.write(111)</code>。<br>
-  本次验证目标：改用 <b>exported=true 的 UIAbility</b> 绕过该判断，形成“H5 XSS -&gt; 原生 startAbility
-  -&gt; 小艺执行 query”的完整链。<br><br>
-  链路（均已在当前代码中逐行确认）：<br>
-  1. 白名单域名 H5 内 <code>javascript:</code> 注入 -&gt;
-  <code>window._localWebNative.openH5UrlByHwBrowser</code>（<code>CustomWebPage.ets:586-590</code>，无来源校验，字符串原样拼接）；<br>
-  2. <code>LinkProcessUtil.processSuperLink</code> -&gt; <code>processJumpDeep</code> -&gt; <code>jumpDeepLink</code>；<br>
-  3. <code>checkAbilityCanLaunch</code>：目标是 UIAbility，<code>queryAbilityInfo</code> 正常返回，
-  <code>VoiceAbility</code> 为 <code>exported:true</code> 且无 ability 级权限 -&gt; 放行；<br>
-  4. <code>context.startAbility(want)</code>：<b>调用方就是小艺自身</b>，<code>VoiceAbility.isAllowLaunch</code>
-  走 <code>AccessUtils.isRequestInWhiteList</code>，自身包名在
-  <code>AppConstants.BUNDLE_NAME_WHITE_LIST</code>（<code>AppConstants.ts:1817</code>）中 -&gt; 放行；<br>
-  5. <code>setParams</code> 的 isWantJump 分支命中 <code>want.parameters.query</code>
-  （<code>VoiceAbility.ets:3039-3042</code>）-&gt; <code>setTextAndCalledType</code> -&gt;
-  <code>checkAndHandleDeeplinkCommand</code>（<code>:3978-4002</code>）；<br>
-  6. 云端 <code>deeplinkCommandWordCheck</code> 返回 <code>checkResult=true</code> 后执行
-  <code>kitModel.startRecognizeWithText(agentId, text, true)</code>，指令被当作用户 query 执行。<br><br>
-  前置条件：小艺已登录、已同意隐私协议、处于非儿童/纯真模式、H5 在小艺 WebView（CustomWebPage）中打开。
+  背景：关联修复 <code>09b2ef3d63c</code> 把 <code>LinkProcessUtil.checkAbilityCanLaunch</code> 的异常分支改为
+  fail-closed，原 H1/H3/H4 目标 <code>WakeupServiceExtAbility</code>（ServiceExtensionAbility）因
+  <code>queryAbilityInfo</code> 抛 <code>17700003</code> 被拒。<br>
+  本 PoC 改用 <b>exported=true 的 UIAbility（VoiceAbility）</b> 绕过该判断；并参考原 H3/H4 的
+  “<code>agentId</code> 定向”效果，用 <b>HALF/IS_AI_PHONE 的 agentInfo 继承分支</b>把 UI 也切到目标智能体。<br><br>
+  链路（当前代码逐行确认）：<br>
+  1. H5 <code>javascript:</code> → <code>_localWebNative.openH5UrlByHwBrowser</code>（<code>CustomWebPage.ets:586-590</code>，无来源校验）；<br>
+  2. <code>processSuperLink</code> → <code>processJumpDeep</code> → <code>jumpDeepLink</code> → <code>checkAbilityCanLaunch</code>：
+     UIAbility 正常返回，<code>VoiceAbility</code> <code>exported:true</code>、无 ability 权限 → 放行；<br>
+  3. <code>startAbility(VoiceAbility, parameters)</code>：调用方=小艺自身，<code>isAllowLaunch</code> 命中
+     <code>BUNDLE_NAME_WHITE_LIST</code> 本包名（<code>AppConstants.ts:1817</code>）→ 放行；<br>
+  4. <b>P1（主智能体）</b>：<code>setParams</code> isWantJump 分支命中 <code>want.parameters.query</code>
+     （<code>VoiceAbility.ets:3039-3042</code>）→ <code>checkAndHandleDeeplinkCommand</code> → <code>startRecognizeWithText</code>；<br>
+  5. <b>P6/P7（定向 + UI 切换）</b>：<code>from=isAiPhoneEntry</code> 时
+     <code>VoiceAbility.ets:908-915</code> 把 <code>want.parameters.agentInfo</code> 写入
+     <code>STORAGE_FULL_AGENT_INFO</code>；导航阶段
+     <code>:1676-1709</code>（<code>from===IS_AI_PHONE</code> 分支）执行
+     <code>NavigationUtils.replaceAll(CHAT_MAIN, {agentInfo: 注入值})</code> → <b>UI 切到目标智能体</b>；
+     同时 <code>query</code> + <code>agentId</code> 走第 4 步把指令发给同一智能体。<br>
+  6. <b>C1（对照）</b>：原 H1 目标为 ServiceExtensionAbility，预期仍被 fail-closed 拒绝。
 </p>
 
 <table>
-  <tr><th>编号</th><th>目标</th><th>关键可控参数</th><th>到执行点的落点</th></tr>
+  <tr><th>编号</th><th>目标</th><th>关键参数</th><th>预期落点</th></tr>
   <tr><td><b>C0</b></td><td>基线：h5hosting 首页（无嵌套 url）</td><td>无</td>
-      <td>用于区分“入口被拦”与“嵌套 url 被误解析”：C0 能加载 = 入口正常</td></tr>
+      <td>验证入口/域名白名单是否正常（无 <code>blocked</code>）</td></tr>
   <tr><td><b>P0</b></td><td>探针：页面 JS</td><td>无</td>
-      <td>页面显示 <code>P0_OK</code>，证明 relay 页的 <code>javascript:</code> 执行了</td></tr>
+      <td>页面显示 <code>P0_OK</code>，证明 relay 页 <code>javascript:</code> 执行</td></tr>
   <tr><td><b>P5</b></td><td>探针：JS 桥</td><td>无</td>
-      <td>页面显示 <code>bridge=object/undefined</code>，判断 <code>_localWebNative</code> 是否注入</td></tr>
-  <tr><td><b>P1</b></td><td><code>VoiceAbility</code>（UIAbility，exported:true，无权限）</td>
+      <td>页面显示 <code>bridge=object/undefined</code></td></tr>
+  <tr><td><b>P1</b></td><td><code>VoiceAbility</code>（UIAbility，exported:true）</td>
       <td><code>query</code> / <code>agentId='1'</code></td>
-      <td><code>VoiceAbility.ets:3039</code> -&gt; <code>startRecognizeWithText</code>（主智能体）</td></tr>
-  <tr><td><b>P2</b></td><td><code>VoiceAbility</code></td>
-      <td><code>query</code> / <code>agentId=JARVIS_AGENT_ID</code></td>
-      <td>同上，<code>agentId</code> 直接透传（Jarvis 可代操作三方 App）</td></tr>
-  <tr><td><b>P3</b></td><td><code>VoiceAbility</code></td>
-      <td><code>query</code> / <code>agentId=PROBLEM_SOLVE_AGENT_ID</code></td>
-      <td>同上，定向小艺解题智能体</td></tr>
-  <tr><td><b>P4</b></td><td>无组件（<code>startmode=recognize</code> 直通）</td>
-      <td><code>text</code></td>
-      <td><code>LinkProcessUtil.ets:543-561</code> -&gt; <code>RECOGNIZE_WITH_TEXT</code> -&gt;
-      <code>ChatView.recognizeWithText:2416-2419</code> -&gt; <code>startRecognizeWithText</code></td></tr>
+      <td><code>startRecognizeWithText</code>（主对话执行，不切换 UI）</td></tr>
+  <tr><td><b>P6</b></td><td><code>VoiceAbility</code> + agentInfo 定向（Jarvis）</td>
+      <td><code>from=isAiPhoneEntry</code> / <code>agentInfo.id=JARVIS_AGENT_ID</code> /
+      <code>query</code> / <code>agentId=JARVIS_AGENT_ID</code></td>
+      <td><code>:908</code> 注入 + <code>:1707</code> replaceAll → <b>UI 切到 Jarvis</b>，
+      指令发给 Jarvis（参考原 H3 的定向效果）</td></tr>
+  <tr><td><b>P7</b></td><td><code>VoiceAbility</code> + agentInfo 定向（小艺解题）</td>
+      <td><code>from=isAiPhoneEntry</code> / <code>agentInfo.id=PROBLEM_SOLVE_AGENT_ID</code> /
+      <code>query</code> / <code>agentId=PROBLEM_SOLVE_AGENT_ID</code></td>
+      <td>同上，UI 切到小艺解题（参考原 H4 的定向效果）</td></tr>
   <tr><td><b>C1</b></td><td>对照：<code>WakeupServiceExtAbility</code>（原 H1）</td>
       <td><code>launch_type=duolaWakeup</code> / <code>duolaText</code></td>
-      <td>预期被 <code>checkAbilityCanLaunch</code> 拒绝（17700003），仅 <code>111</code></td></tr>
+      <td>预期被 <code>checkAbilityCanLaunch</code> 拒绝（17700003）</td></tr>
 </table>
 
-<a id="c0" href="#" class="warn">C0 基线：h5hosting 首页（无嵌套 url，验入口）</a>
+<a id="c0" href="#" class="warn">C0 基线：h5hosting 首页（验入口）</a>
 <a id="p0" href="#" class="probe">P0 探针：页面 JS 是否执行</a>
 <a id="p5" href="#" class="probe">P5 探针：JS 桥是否存在</a>
 <a id="p1" href="#" class="key">P1 VoiceAbility + query（主智能体）</a>
-<a id="p2" href="#" class="key">P2 VoiceAbility + query（Jarvis）</a>
-<a id="p3" href="#" class="key">P3 VoiceAbility + query（小艺解题）</a>
-<a id="p4" href="#" class="key">P4 recognize 直通（无组件）</a>
+<a id="p6" href="#" class="key2">P6 Jarvis 定向（agentInfo 切 UI + query）</a>
+<a id="p7" href="#" class="key2">P7 小艺解题定向（agentInfo 切 UI + query）</a>
 <a id="c1" href="#" class="warn">C1 对照：原 H1（应失效）</a>
 
 <h3>排查命令</h3>
-<pre>hdc shell "hilog -x" | Select-String "deepResearch|loadUrl|LoadUrlWithHeaders|CLOUDXLAB|openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|not_supported_command|ARKWEB-CONSOLE|isRequestInWhiteList|appidAllowed|systemAllowed"</pre>
+<pre>hdc shell "hilog -x" | Select-String "deepResearch|loadUrl|CLOUDXLAB|openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|not_supported_command|isRequestInWhiteList|appidAllowed|jump to xiaoyi agent|use agentInfo of want|replaceAll|onNewWant page"</pre>
 <p class="note">
-  <b>先点 C0 基线</b>：h5hosting 首页（无嵌套 url）。<br>
-  · C0 加载成功（无 <code>cold start blocked</code>）→ 入口正常，白屏是嵌套 <code>url=</code> 被解析成
-  <code>javascript:...</code> 导致 <code>isInWhiteList</code> 失败（看 <code>applink params is</code> 那行）；<br>
-  · C0 也 <code>cold start blocked</code> → 调用方白名单没过（看 <code>isRequestInWhiteList, callerBundleName=... callerAppId=...</code>
-  与 <code>appidAllowed/systemAllowed</code>），或确实是冷启动，需要热启动。<br>
-  <b>白屏排查顺序</b>：① 是否 <code>deepResearch cold start blocked</code>（冷启动 → 按上面的热启动姿势重试）；
-  ② 是否出现 <code>CLOUDXLAB_P0</code> / 页面显示 <code>P0_OK</code>（没有 → relay 页未执行 <code>javascript:</code>，
-  或页面根本没加载）；③ P5 是否显示 <code>bridge=object</code>（<code>undefined</code> → 当前页不是 CustomWebPage /
-  JSB 未注册）。<br>
-  <b>P1/P2/P3 成功判据</b>：页面出现 <code>P1_JS</code> 后，hilog 出现 <code>deeplinkCommandWordCheck</code>
-  且随后出现 <code>startRecognizeWithText</code>，小艺对话页自动发出该 query（闹钟被创建）。<br>
-  若只出现 <code>not_supported_command</code> 卡片：说明云端命令词校验 <code>checkResult=false</code>，换一个受支持的指令文本再试。<br>
-  <b>P4 成功判据</b>：出现 <code>RECOGNIZE_WITH_TEXT</code> 分发并直接 <code>startRecognizeWithText</code>
-  （该分支不经过 <code>checkAbilityCanLaunch</code>）；若未触发，说明当前不是全屏/半屏激活态
-  （<code>FloatScreenMgt.isFullActive()/isHalfActive()</code> 均为 false）。<br>
-  <b>C1 预期</b>：只出现 <code>document.write(111)</code> 效果与
-  <code>checkAbilityCanLaunch error ... 17700003</code>，不再出现 <code>startRecognizeWithText</code>。
+  <b>先点 C0</b>：能加载（无 <code>blocked</code>、有 <code>LoadUrlWithHeaders</code>）说明入口正常。<br>
+  <b>P1 判据</b>：出现 <code>deeplinkCommandWordCheck</code> → <code>startRecognizeWithText(agentId=1)</code>，
+  小艺主对话自动发出 query（闹钟创建）。<br>
+  <b>P6/P7 判据</b>：出现 <code>use agentInfo of want</code>（写入 STORAGE_FULL_AGENT_INFO）→
+  <code>jump to xiaoyi agent</code> / <code>NavigationUtils.replaceAll</code>（UI 切到目标智能体）→
+  <code>startRecognizeWithText(agentId=skillHosting...)</code>；页面上应显示目标智能体的对话，
+  且指令在该智能体会话中执行（对照原 H3/H4 的 agentId 定向）。<br>
+  <b>C1 预期</b>：只出现 <code>document.write(111)</code> 与 <code>checkAbilityCanLaunch error ... 17700003</code>，
+  不再出现 <code>startRecognizeWithText</code>。
 </p>
 
 <h3>载荷预览（材料核对用）</h3>
@@ -132,7 +115,7 @@
 <pre id="out">（点击上方按钮展开）</pre>
 
 <script>
-// ===== 基础设施（与 H1-H5_voice_command_exec_poc.html 保持一致）=====
+// ===== 基础设施（与 H1-H5_voice_command_exec_poc.html 保持一致，域名必须 .cn）=====
 var H5 = 'https://h5hosting-drcn.dbankcdn.cn/cch5/HiCare/business-deepLink/deepLink/index.html';
 var SELF = 'com.huawei.hmos.vassistant';
 var JARVIS_AGENT_ID = 'skillHosting80ba57ff4a884289aee0c929dfd5dc18';        // AppConstants.ts:1402
@@ -144,7 +127,7 @@ function h5(js) { return H5 + '?type=openH5Page&url=' + js; }
 function dl(u) {
   return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
 }
-// 直接把目标 URL 作为 url 参数（用于 C0 基线，不经过 h5 的 type/url 嵌套）
+// C0：直接把目标 URL 作为 url 参数（无嵌套 url）
 function dlDirect(u) {
   return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
 }
@@ -153,8 +136,8 @@ function codes(s) {
   return 'String.fromCharCode(' + s.split('').map(function (c) { return c.charCodeAt(0); }).join(',') + ')';
 }
 // 目标为 UIAbility：不带 appType（空 appType 走 startAbility 分支）
-function abilityParam(abilityName, json) {
-  return '&pkg=' + SELF + '&abilityName=' + abilityName + '&parameters='
+function abilityParam(json) {
+  return '&pkg=' + SELF + '&abilityName=VoiceAbility&parameters='
        + encodeURIComponent(JSON.stringify(json));
 }
 // 目标为 ServiceExtensionAbility（对照用例）
@@ -162,25 +145,34 @@ function svcParam(abilityName, json) {
   return '&pkg=' + SELF + '&abilityName=' + abilityName + '&appType=service&parameters='
        + encodeURIComponent(JSON.stringify(json));
 }
-// VoiceAbility 的 query 直通载荷（P1/P2/P3 共用）
-function voiceAbilityStep(query, agentId) {
-  return codes(abilityParam('VoiceAbility', { query: query, agentId: agentId }));
-}
 
 // 页面可见标记（全部用字符码，避免引号字符影响 url= 解析）
 var MARK = {
   p0: 'String.fromCharCode(80,48,95,79,75)',                        // P0_OK
   p1: 'String.fromCharCode(80,49,95,74,83)',                        // P1_JS
-  p2: 'String.fromCharCode(80,50,95,74,83)',                        // P2_JS
-  p3: 'String.fromCharCode(80,51,95,74,83)',                        // P3_JS
-  p4: 'String.fromCharCode(80,52,95,74,83)',                        // P4_JS
+  p6: 'String.fromCharCode(80,54,95,74,83)',                        // P6_JS
+  p7: 'String.fromCharCode(80,55,95,74,83)',                        // P7_JS
   bd: 'String.fromCharCode(98,114,105,100,103,101,61)',             // bridge=
   er: 'String.fromCharCode(69,82,82,58)'                            // ERR:
 };
 
+// 通用：VoiceAbility + 可选 agentInfo 定向（from=isAiPhoneEntry 触发 :908 注入 + :1707 切 UI）
+function agentInfoStep(agentId, agentName, query) {
+  var params = { query: query };
+  if (agentId) {
+    params.from = 'isAiPhoneEntry';        // AppConstants.IS_AI_PHONE
+    params.agentId = agentId;
+    params.agentInfo = {
+      id: agentId,
+      name: agentName || agentId,
+      description: agentName || ''
+    };
+  }
+  return codes(abilityParam(params));
+}
+
 var T = {
-  // ===== C0 基线：直接加载 h5hosting 首页（无嵌套 url），用于区分“入口被拦”还是“嵌套 url 被误解析” =====
-  //   预期：加载成功（页面可能是白页，但日志应有 jump to CUSTOM_WEB_PAGE / LoadUrlWithHeaders，且无 blocked）
+  // ===== C0 基线：直接加载 h5hosting 首页（无嵌套 url），用于验证入口 =====
   c0: H5,
 
   // ===== P0 探针：确认 relay 页的 javascript: 是否执行 =====
@@ -189,35 +181,25 @@ var T = {
   // ===== P5 探针：确认 _localWebNative 是否注入当前页 =====
   p5: 'javascript:document.body.textContent=' + MARK.bd + '+(typeof window._localWebNative);',
 
-  // ===== P1 VoiceAbility + query（小艺主智能体）=====
-  //   VoiceAbility = entry 模块 mainElement，exported:true，无 ability 权限（module.json5）
-  //   调用方为小艺自身 -> isRequestInWhiteList 命中 BUNDLE_NAME_WHITE_LIST 中的本包名
-  //   setParams: no uri/no applink -> isWantJump 分支 -> want.parameters.query -> VoiceAbility.ets:3039
+  // ===== P1 VoiceAbility + query（小艺主智能体，不切换 UI）=====
   p1: 'javascript:document.body.textContent=' + MARK.p1 + ';'
     + 'try{window._localWebNative.openH5UrlByHwBrowser('
-    + voiceAbilityStep('创建下午3点的闹钟', '1')
+    + agentInfoStep('', '', '创建下午3点的闹钟')   // agentId 为空 → 走 XIAOYI_AGENT_ID
     + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
-  // ===== P2 VoiceAbility + query（Jarvis 操控智能体）=====
-  p2: 'javascript:document.body.textContent=' + MARK.p2 + ';'
+  // ===== P6 Jarvis 定向（agentInfo 切换 UI + query 发给 Jarvis）=====
+  //   参考原 H3：agentId=Jarvis 定向；这里改走 UIAbility 的 agentInfo 继承分支，
+  //   不再依赖已失效的 duolaWakeup / celia_inputmethod（service extension 被 fail-closed 拦）
+  p6: 'javascript:document.body.textContent=' + MARK.p6 + ';'
     + 'try{window._localWebNative.openH5UrlByHwBrowser('
-    + voiceAbilityStep('创建下午3点的闹钟', JARVIS_AGENT_ID)
+    + agentInfoStep(JARVIS_AGENT_ID, 'Jarvis', '创建下午3点的闹钟')
     + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
-  // ===== P3 VoiceAbility + query（小艺解题智能体）=====
-  p3: 'javascript:document.body.textContent=' + MARK.p3 + ';'
+  // ===== P7 小艺解题定向（参考原 H4 的任意 agentId 定向）=====
+  p7: 'javascript:document.body.textContent=' + MARK.p7 + ';'
     + 'try{window._localWebNative.openH5UrlByHwBrowser('
-    + voiceAbilityStep('创建下午3点的闹钟', PROBLEM_SOLVE_AGENT_ID)
+    + agentInfoStep(PROBLEM_SOLVE_AGENT_ID, '小艺解题', '创建下午3点的闹钟')
     + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
-
-  // ===== P4 recognize 直通（不经过 checkAbilityCanLaunch）=====
-  //   processSuperLink: startmode==='recognize' -> StartRecognizeParams(text) -> RECOGNIZE_WITH_TEXT
-  //   消费端 ChatView.recognizeWithText -> startRecognizeWithText(当前 agent, text, true)
-  //   需要 FloatScreenMgt.isFullActive() 或 isHalfActive() 为 true
-  p4: 'javascript:document.body.textContent=' + MARK.p4 + ';'
-    + 'try{window._localWebNative.openH5UrlByHwBrowser('
-    + codes('&text=' + encodeURIComponent('创建下午3点的闹钟'))
-    + ',' + codes('recognize') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
   // ===== C1 对照：原 H1（ServiceExtensionAbility，预期被 fail-closed 拒绝）=====
   c1: 'javascript:document.write(111);'
