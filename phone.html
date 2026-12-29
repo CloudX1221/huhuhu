@@ -71,6 +71,8 @@
 
 <table>
   <tr><th>编号</th><th>目标</th><th>关键可控参数</th><th>到执行点的落点</th></tr>
+  <tr><td><b>C0</b></td><td>基线：h5hosting 首页（无嵌套 url）</td><td>无</td>
+      <td>用于区分“入口被拦”与“嵌套 url 被误解析”：C0 能加载 = 入口正常</td></tr>
   <tr><td><b>P0</b></td><td>探针：页面 JS</td><td>无</td>
       <td>页面显示 <code>P0_OK</code>，证明 relay 页的 <code>javascript:</code> 执行了</td></tr>
   <tr><td><b>P5</b></td><td>探针：JS 桥</td><td>无</td>
@@ -93,6 +95,7 @@
       <td>预期被 <code>checkAbilityCanLaunch</code> 拒绝（17700003），仅 <code>111</code></td></tr>
 </table>
 
+<a id="c0" href="#" class="warn">C0 基线：h5hosting 首页（无嵌套 url，验入口）</a>
 <a id="p0" href="#" class="probe">P0 探针：页面 JS 是否执行</a>
 <a id="p5" href="#" class="probe">P5 探针：JS 桥是否存在</a>
 <a id="p1" href="#" class="key">P1 VoiceAbility + query（主智能体）</a>
@@ -102,8 +105,13 @@
 <a id="c1" href="#" class="warn">C1 对照：原 H1（应失效）</a>
 
 <h3>排查命令</h3>
-<pre>hdc shell "hilog -x" | Select-String "deepResearch|loadUrl|LoadUrlWithHeaders|CLOUDXLAB|openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|not_supported_command|ARKWEB-CONSOLE"</pre>
+<pre>hdc shell "hilog -x" | Select-String "deepResearch|loadUrl|LoadUrlWithHeaders|CLOUDXLAB|openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|not_supported_command|ARKWEB-CONSOLE|isRequestInWhiteList|appidAllowed|systemAllowed"</pre>
 <p class="note">
+  <b>先点 C0 基线</b>：h5hosting 首页（无嵌套 url）。<br>
+  · C0 加载成功（无 <code>cold start blocked</code>）→ 入口正常，白屏是嵌套 <code>url=</code> 被解析成
+  <code>javascript:...</code> 导致 <code>isInWhiteList</code> 失败（看 <code>applink params is</code> 那行）；<br>
+  · C0 也 <code>cold start blocked</code> → 调用方白名单没过（看 <code>isRequestInWhiteList, callerBundleName=... callerAppId=...</code>
+  与 <code>appidAllowed/systemAllowed</code>），或确实是冷启动，需要热启动。<br>
   <b>白屏排查顺序</b>：① 是否 <code>deepResearch cold start blocked</code>（冷启动 → 按上面的热启动姿势重试）；
   ② 是否出现 <code>CLOUDXLAB_P0</code> / 页面显示 <code>P0_OK</code>（没有 → relay 页未执行 <code>javascript:</code>，
   或页面根本没加载）；③ P5 是否显示 <code>bridge=object</code>（<code>undefined</code> → 当前页不是 CustomWebPage /
@@ -134,6 +142,10 @@ var PROBLEM_SOLVE_AGENT_ID = 'skillHostingdd7c2bfa6d4f4f16b5210e51bd689c88'; // 
 function h5(js) { return H5 + '?type=openH5Page&url=' + js; }
 // 外层整体 encodeURIComponent
 function dl(u) {
+  return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
+}
+// 直接把目标 URL 作为 url 参数（用于 C0 基线，不经过 h5 的 type/url 嵌套）
+function dlDirect(u) {
   return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
 }
 // 字符串转字符码，避免引号/& 干扰 H5 页面 url 拼接解析
@@ -167,6 +179,10 @@ var MARK = {
 };
 
 var T = {
+  // ===== C0 基线：直接加载 h5hosting 首页（无嵌套 url），用于区分“入口被拦”还是“嵌套 url 被误解析” =====
+  //   预期：加载成功（页面可能是白页，但日志应有 jump to CUSTOM_WEB_PAGE / LoadUrlWithHeaders，且无 blocked）
+  c0: H5,
+
   // ===== P0 探针：确认 relay 页的 javascript: 是否执行 =====
   p0: 'javascript:document.body.textContent=' + MARK.p0 + ';',
 
@@ -219,7 +235,7 @@ var T = {
 // ===== 绑定 deeplink =====
 Object.keys(T).forEach(function (k) {
   var el = document.getElementById(k);
-  if (el) { el.href = dl(h5(T[k])); }
+  if (el) { el.href = (k === 'c0') ? dlDirect(T[k]) : dl(h5(T[k])); }
 });
 
 // ===== 载荷预览（仅本地 DOM 操作，不影响 deeplink）=====
@@ -233,11 +249,13 @@ document.getElementById('dump').onclick = function () {
   var lines = [];
   Object.keys(T).forEach(function (k) {
     lines.push('════════ ' + k.toUpperCase() + ' ════════');
-    lines.push('【1】实际执行的 JS（String.fromCharCode 已还原）：');
-    lines.push(decode(T[k]));
-    lines.push('');
+    if (k !== 'c0') {
+      lines.push('【1】实际执行的 JS（String.fromCharCode 已还原）：');
+      lines.push(decode(T[k]));
+      lines.push('');
+    }
     lines.push('【2】最终 deeplink：');
-    lines.push(dl(h5(T[k])));
+    lines.push((k === 'c0') ? dlDirect(T[k]) : dl(h5(T[k])));
     lines.push('');
   });
   document.getElementById('out').textContent = lines.join('\n');
