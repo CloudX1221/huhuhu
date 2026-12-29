@@ -8,12 +8,15 @@
   body { font-family: -apple-system, 'PingFang SC', sans-serif; max-width: 760px; margin: 0 auto; padding: 20px; line-height: 2; }
   h3 { margin: 26px 0 8px; font-size: 15px; color: #333; border-bottom: 2px solid #eee; padding-bottom: 6px; }
   .note { font-size: 13px; color: #888; margin: 0 0 10px; line-height: 1.7; }
+  .warnbox { background: #fff7e6; border: 1px solid #ffd591; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.9; color: #614700; }
   a, button { display: inline-block; margin: 4px 8px 4px 0; padding: 7px 16px; border: 1px solid #d0d4da;
               border-radius: 6px; background: #fff; color: #1f2329; font-size: 14px; text-decoration: none;
               cursor: pointer; font-family: inherit; }
   a:hover, button:hover { background: #f0f2f5; }
   .key { background: #1f6feb; border-color: #1f6feb; color: #fff; }
   .key:hover { background: #1a5fd0; }
+  .probe { background: #1a7f37; border-color: #1a7f37; color: #fff; }
+  .probe:hover { background: #14612a; }
   .warn { background: #f3f4f6; border-color: #b8bec7; color: #444; }
   code { background: #f2f3f5; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
   pre { background: #f7f8fa; border: 1px solid #e5e6eb; border-radius: 6px; padding: 12px;
@@ -26,6 +29,22 @@
 <body>
 
 <h3>手机端语音指令执行 PoC：exported=true 的 UIAbility（VoiceAbility）</h3>
+
+<div class="warnbox">
+  <b>先看这里：白屏 = 冷启动被拦，不是载荷问题。</b><br>
+  <code>page=CustomWebPage&amp;launchFrom=deepResearch</code> 的门控是“赋值式”：
+  冷启动 <code>onWindowStageCreate:2224-2244</code> 下 <code>isFromWhiteList / isInWhiteList</code> 不通过时
+  <code>webParam.uri</code> 不赋值 → <code>loadUrl uri is empty</code> → <b>白屏</b>。
+  实测日志 <code>deepResearch cold start blocked</code> 即为此<br>
+  正确姿势（热启动，必须全部满足）：<br>
+  1. 先正常打开小艺，停在<b>小艺主智能体对话页</b>（<code>getCurFullAgentId() === XIAOYI_AGENT_ID</code>），
+  然后<b>切到后台（不要杀进程、不要 force-stop）</b>；<br>
+  2. 导航栈顶<b>不是</b> CustomWebPage（若已停在 Web 页，先返回主对话）；<br>
+  3. 用<b>华为浏览器</b>打开本页并点击按钮（<code>com.huawei.hmos.browser</code> 在调用方白名单）。<br>
+  判读：热启动成功时日志会出现 <code>deepResearch hot start blocked</code>（URL 白名单未命中时的已知实现缺陷）
+  且随后仍有 <code>LoadUrlWithHeaders</code>；冷启动只有 <code>deepResearch cold start blocked</code> + 白屏。
+</div>
+
 <p class="note">
   背景：关联修复 <code>09b2ef3d63c</code> 把三份 <code>LinkProcessUtil.checkAbilityCanLaunch</code> 的异常分支由
   <code>return true</code> 改为 <code>return false</code>（fail-closed）。原 H1/H3 目标是
@@ -52,6 +71,10 @@
 
 <table>
   <tr><th>编号</th><th>目标</th><th>关键可控参数</th><th>到执行点的落点</th></tr>
+  <tr><td><b>P0</b></td><td>探针：页面 JS</td><td>无</td>
+      <td>页面显示 <code>P0_OK</code>，证明 relay 页的 <code>javascript:</code> 执行了</td></tr>
+  <tr><td><b>P5</b></td><td>探针：JS 桥</td><td>无</td>
+      <td>页面显示 <code>bridge=object/undefined</code>，判断 <code>_localWebNative</code> 是否注入</td></tr>
   <tr><td><b>P1</b></td><td><code>VoiceAbility</code>（UIAbility，exported:true，无权限）</td>
       <td><code>query</code> / <code>agentId='1'</code></td>
       <td><code>VoiceAbility.ets:3039</code> -&gt; <code>startRecognizeWithText</code>（主智能体）</td></tr>
@@ -70,6 +93,8 @@
       <td>预期被 <code>checkAbilityCanLaunch</code> 拒绝（17700003），仅 <code>111</code></td></tr>
 </table>
 
+<a id="p0" href="#" class="probe">P0 探针：页面 JS 是否执行</a>
+<a id="p5" href="#" class="probe">P5 探针：JS 桥是否存在</a>
 <a id="p1" href="#" class="key">P1 VoiceAbility + query（主智能体）</a>
 <a id="p2" href="#" class="key">P2 VoiceAbility + query（Jarvis）</a>
 <a id="p3" href="#" class="key">P3 VoiceAbility + query（小艺解题）</a>
@@ -77,13 +102,18 @@
 <a id="c1" href="#" class="warn">C1 对照：原 H1（应失效）</a>
 
 <h3>排查命令</h3>
-<pre>hdc shell "hilog -x" | Select-String "openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|isFromWhiteList|not_supported_command"</pre>
+<pre>hdc shell "hilog -x" | Select-String "deepResearch|loadUrl|LoadUrlWithHeaders|CLOUDXLAB|openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|startRecognizeWithText|deeplinkCommandWordCheck|not_supported_command|ARKWEB-CONSOLE"</pre>
 <p class="note">
-  <b>P1/P2/P3 成功判据</b>：出现 <code>deeplinkCommandWordCheck</code> 且随后出现
-  <code>startRecognizeWithText</code>，小艺对话页自动发出该 query（闹钟被创建）。<br>
+  <b>白屏排查顺序</b>：① 是否 <code>deepResearch cold start blocked</code>（冷启动 → 按上面的热启动姿势重试）；
+  ② 是否出现 <code>CLOUDXLAB_P0</code> / 页面显示 <code>P0_OK</code>（没有 → relay 页未执行 <code>javascript:</code>，
+  或页面根本没加载）；③ P5 是否显示 <code>bridge=object</code>（<code>undefined</code> → 当前页不是 CustomWebPage /
+  JSB 未注册）。<br>
+  <b>P1/P2/P3 成功判据</b>：页面出现 <code>P1_JS</code> 后，hilog 出现 <code>deeplinkCommandWordCheck</code>
+  且随后出现 <code>startRecognizeWithText</code>，小艺对话页自动发出该 query（闹钟被创建）。<br>
   若只出现 <code>not_supported_command</code> 卡片：说明云端命令词校验 <code>checkResult=false</code>，换一个受支持的指令文本再试。<br>
   <b>P4 成功判据</b>：出现 <code>RECOGNIZE_WITH_TEXT</code> 分发并直接 <code>startRecognizeWithText</code>
-  （该分支不经过 <code>checkAbilityCanLaunch</code>）；若未触发，说明当前不是全屏/半屏激活态（<code>FloatScreenMgt.isFullActive()/isHalfActive()</code> 均为 false）。<br>
+  （该分支不经过 <code>checkAbilityCanLaunch</code>）；若未触发，说明当前不是全屏/半屏激活态
+  （<code>FloatScreenMgt.isFullActive()/isHalfActive()</code> 均为 false）。<br>
   <b>C1 预期</b>：只出现 <code>document.write(111)</code> 效果与
   <code>checkAbilityCanLaunch error ... 17700003</code>，不再出现 <code>startRecognizeWithText</code>。
 </p>
@@ -125,36 +155,53 @@ function voiceAbilityStep(query, agentId) {
   return codes(abilityParam('VoiceAbility', { query: query, agentId: agentId }));
 }
 
+// 页面可见标记（全部用字符码，避免引号字符影响 url= 解析）
+var MARK = {
+  p0: 'String.fromCharCode(80,48,95,79,75)',                        // P0_OK
+  p1: 'String.fromCharCode(80,49,95,74,83)',                        // P1_JS
+  p2: 'String.fromCharCode(80,50,95,74,83)',                        // P2_JS
+  p3: 'String.fromCharCode(80,51,95,74,83)',                        // P3_JS
+  p4: 'String.fromCharCode(80,52,95,74,83)',                        // P4_JS
+  bd: 'String.fromCharCode(98,114,105,100,103,101,61)',             // bridge=
+  er: 'String.fromCharCode(69,82,82,58)'                            // ERR:
+};
+
 var T = {
+  // ===== P0 探针：确认 relay 页的 javascript: 是否执行 =====
+  p0: 'javascript:document.body.textContent=' + MARK.p0 + ';',
+
+  // ===== P5 探针：确认 _localWebNative 是否注入当前页 =====
+  p5: 'javascript:document.body.textContent=' + MARK.bd + '+(typeof window._localWebNative);',
+
   // ===== P1 VoiceAbility + query（小艺主智能体）=====
   //   VoiceAbility = entry 模块 mainElement，exported:true，无 ability 权限（module.json5）
   //   调用方为小艺自身 -> isRequestInWhiteList 命中 BUNDLE_NAME_WHITE_LIST 中的本包名
   //   setParams: no uri/no applink -> isWantJump 分支 -> want.parameters.query -> VoiceAbility.ets:3039
-  p1: 'javascript:document.write(111);'
-    + 'window._localWebNative.openH5UrlByHwBrowser('
+  p1: 'javascript:document.body.textContent=' + MARK.p1 + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
     + voiceAbilityStep('创建下午3点的闹钟', '1')
-    + ',' + codes('cct') + ')',
+    + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
   // ===== P2 VoiceAbility + query（Jarvis 操控智能体）=====
-  p2: 'javascript:document.write(111);'
-    + 'window._localWebNative.openH5UrlByHwBrowser('
+  p2: 'javascript:document.body.textContent=' + MARK.p2 + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
     + voiceAbilityStep('创建下午3点的闹钟', JARVIS_AGENT_ID)
-    + ',' + codes('cct') + ')',
+    + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
   // ===== P3 VoiceAbility + query（小艺解题智能体）=====
-  p3: 'javascript:document.write(111);'
-    + 'window._localWebNative.openH5UrlByHwBrowser('
+  p3: 'javascript:document.body.textContent=' + MARK.p3 + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
     + voiceAbilityStep('创建下午3点的闹钟', PROBLEM_SOLVE_AGENT_ID)
-    + ',' + codes('cct') + ')',
+    + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
   // ===== P4 recognize 直通（不经过 checkAbilityCanLaunch）=====
   //   processSuperLink: startmode==='recognize' -> StartRecognizeParams(text) -> RECOGNIZE_WITH_TEXT
   //   消费端 ChatView.recognizeWithText -> startRecognizeWithText(当前 agent, text, true)
   //   需要 FloatScreenMgt.isFullActive() 或 isHalfActive() 为 true
-  p4: 'javascript:'
-    + 'window._localWebNative.openH5UrlByHwBrowser('
+  p4: 'javascript:document.body.textContent=' + MARK.p4 + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
     + codes('&text=' + encodeURIComponent('创建下午3点的闹钟'))
-    + ',' + codes('recognize') + ')',
+    + ',' + codes('recognize') + ')}catch(e){document.body.textContent=' + MARK.er + '+e}',
 
   // ===== C1 对照：原 H1（ServiceExtensionAbility，预期被 fail-closed 拒绝）=====
   c1: 'javascript:document.write(111);'
