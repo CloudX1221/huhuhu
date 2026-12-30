@@ -107,7 +107,14 @@
 var H5 = 'https://h5hosting-drcn.dbankcdn.cn/cch5/HiCare/business-deepLink/deepLink/index.html';
 var SELF = 'com.huawei.hmos.vassistant';
 
-function h5(js) { return H5 + '?type=openH5Page&url=' + js; }
+// 严格百分号编码（encodeURIComponent 不编码 ' ( ) ! *，会被 WebView/URLUtil 归一化导致跳系统浏览器）
+function encAll(s) {
+  return s.replace(/[^A-Za-z0-9\-_.~]/g, function (ch) {
+    var h = ch.charCodeAt(0).toString(16).toUpperCase();
+    return '%' + (h.length < 2 ? '0' + h : h);
+  });
+}
+function h5(js) { return H5 + '?type=openH5Page&url=' + encAll(js); }
 function dl(u) {
   return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
 }
